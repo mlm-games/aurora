@@ -212,6 +212,8 @@ AuroraWindowSize aurora_get_window_size();
 bool aurora_set_surface(const AuroraSurfaceDesc* desc);
 void aurora_set_surface_size(uint32_t width, uint32_t height, float scale);
 
+typedef void (*AuroraFrameCallback)();
+void aurora_set_frame_callback(AuroraFrameCallback callback);
 AuroraBackend aurora_get_backend();
 const AuroraBackend* aurora_get_available_backends(size_t* count);
 float aurora_get_timescale();

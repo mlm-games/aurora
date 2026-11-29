@@ -1,5 +1,7 @@
 #include "gpu.hpp"
 
+#include <cstdlib>
+
 #include <algorithm>
 #include <atomic>
 #include <array>
@@ -759,10 +761,14 @@ bool initialize(AuroraBackend auroraBackend, bool allowCpu) {
   g_device = {};
   g_queue = {};
   auto startupSurface = [&] {
+    // Hosted: the host owns the surface, so there is none to create here.
+    if (g_hosted) {
+      return wgpu::Surface{};
+    }
     window::SurfaceLock activityLock{g_config.surface.type == AURORA_SURFACE_SDL_MANAGED};
     return create_surface(g_instance, g_config.surface, "Startup surface");
   }();
-  if (!startupSurface && g_config.surface.type != AURORA_SURFACE_HEADLESS) {
+  if (!startupSurface && g_config.surface.type != AURORA_SURFACE_HEADLESS && !g_hosted) {
     return false;
   }
   {
@@ -816,7 +822,8 @@ bool initialize(AuroraBackend auroraBackend, bool allowCpu) {
   if (adapterName.IsUndefined()) {
     adapterName = wgpu::StringView("Unknown");
   }
-  if (!allowCpu && g_adapterInfo.adapterType == wgpu::AdapterType::CPU && backend != wgpu::BackendType::Null) {
+  const bool allowCpuHost = allowCpu || std::getenv("DUSK_ALLOW_CPU_ADAPTER") != nullptr;
+  if (!allowCpuHost && g_adapterInfo.adapterType == wgpu::AdapterType::CPU && backend != wgpu::BackendType::Null) {
     Log.warn("Ignoring CPU adapter: {}", adapterName);
     g_adapterInfo = {};
     g_adapter = {};

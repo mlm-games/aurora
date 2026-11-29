@@ -1,5 +1,8 @@
 #include <aurora/aurora.h>
+#include <aurora/aurora_readback.h>
 #include <aurora/time.hpp>
+
+#include <cstring>
 
 #ifdef AURORA_ENABLE_GX
 #include "gfx/resources.hpp"
@@ -37,7 +40,10 @@
 #include "tracy/Tracy.hpp"
 
 namespace aurora {
+AuroraFrameCallback g_frameCallback = nullptr;
+wgpu::Texture g_hostPresentTexture;
 AuroraConfig g_config;
+bool g_hosted = false;
 uint32_t g_sdlCustomEventsStart;
 char g_gameName[4];
 
@@ -122,6 +128,7 @@ void initialize_ui(const AuroraWindowSize& size) {
 
 AuroraInfo initialize(int argc, char* argv[], const AuroraConfig& config) noexcept {
   g_config = config;
+  g_hosted = std::getenv("DUSK_HOST_HIDDEN") != nullptr;
   Log.info("Aurora initializing");
   log_system_information();
   if (g_config.appName == nullptr) {
@@ -241,6 +248,7 @@ void shutdown() noexcept {
   rmlui::shutdown();
 #endif
   imgui::shutdown();
+  g_hostPresentTexture = {};
   gfx::shutdown();
   webgpu::shutdown();
 #endif
@@ -291,6 +299,108 @@ bool begin_frame() noexcept {
   return true;
 }
 
+#ifdef AURORA_ENABLE_GX
+namespace {
+webgpu::TextureWithSampler g_hostResample;
+wgpu::Buffer g_hostResampleUniforms;
+
+uint32_t scissor_coord(float value, uint32_t extent) {
+  const auto clamped = std::clamp(value, 0.f, static_cast<float>(extent));
+  return static_cast<uint32_t>(std::lround(clamped));
+}
+
+// The host owns the surface, so the frame lands in a texture the host reads back
+// with aurora_read_swapchain_rgba8. Resample then blit, as the surface targets
+// do, so the configured resampler still applies.
+void present_to_host(wgpu::CommandEncoder& encoder, const wgpu::BindGroup& rmlBindGroup, bool rmlOverlay,
+                     const imgui::DrawData& drawData) {
+  const auto& config = webgpu::g_graphicsConfig.surfaceConfiguration;
+  if (!g_hostPresentTexture || g_hostPresentTexture.GetWidth() != config.width ||
+      g_hostPresentTexture.GetHeight() != config.height) {
+    const wgpu::TextureDescriptor descriptor{
+        .label = "Aurora host presentation",
+        .usage = wgpu::TextureUsage::RenderAttachment | wgpu::TextureUsage::CopySrc,
+        .size = {config.width, config.height, 1},
+        .format = config.format,
+    };
+    g_hostPresentTexture = g_device.CreateTexture(&descriptor);
+  }
+  if (!g_hostPresentTexture) {
+    return;
+  }
+
+  auto source = gfx::detail::xfb_present_source();
+  const auto efb = gfx::efb::applied_state();
+  const auto viewport = webgpu::calculate_present_viewport(efb.xfb.size.native_fb_width, efb.xfb.size.native_fb_height,
+                                                          source.size.width, source.size.height);
+  const auto width = std::max(1u, static_cast<uint32_t>(std::lround(viewport.width)));
+  const auto height = std::max(1u, static_cast<uint32_t>(std::lround(viewport.height)));
+  if (!g_hostResample.view || g_hostResample.size.width != width || g_hostResample.size.height != height ||
+      g_hostResample.format != config.format) {
+    g_hostResample = webgpu::create_render_texture(width, height, false);
+  }
+  if (g_hostResample.view) {
+    if (!g_hostResampleUniforms) {
+      const wgpu::BufferDescriptor descriptor{
+          .label = "Aurora host resample uniforms",
+          .usage = wgpu::BufferUsage::Uniform | wgpu::BufferUsage::CopyDst,
+          .size = AURORA_ALIGN(sizeof(webgpu::ResampleUniformBlock), 16),
+      };
+      g_hostResampleUniforms = g_device.CreateBuffer(&descriptor);
+    }
+    if (g_hostResampleUniforms) {
+      const auto uniforms = webgpu::resample_uniform(width, height);
+      g_queue.WriteBuffer(g_hostResampleUniforms, 0, &uniforms, sizeof(uniforms));
+      webgpu::resample(encoder, source, g_hostResample, g_hostResampleUniforms, 0);
+      source = g_hostResample;
+    }
+  }
+
+  const wgpu::RenderPassColorAttachment attachment{
+      .view = g_hostPresentTexture.CreateView(),
+      .loadOp = wgpu::LoadOp::Clear,
+      .storeOp = wgpu::StoreOp::Store,
+  };
+  const wgpu::RenderPassDescriptor passDescriptor{
+      .label = "Host present",
+      .colorAttachmentCount = 1,
+      .colorAttachments = &attachment,
+  };
+  auto pass = encoder.BeginRenderPass(&passDescriptor);
+  pass.SetViewport(viewport.left, viewport.top, viewport.width, viewport.height, 0.f, 1.f);
+  const auto x = scissor_coord(std::floor(viewport.left), config.width);
+  const auto y = scissor_coord(std::floor(viewport.top), config.height);
+  pass.SetScissorRect(x, y, scissor_coord(std::ceil(viewport.left + viewport.width), config.width) - x,
+                      scissor_coord(std::ceil(viewport.top + viewport.height), config.height) - y);
+  pass.SetPipeline(webgpu::copy_pipeline(config.format));
+  pass.SetBindGroup(0, rmlBindGroup && !rmlOverlay ? rmlBindGroup : webgpu::create_copy_bind_group(source));
+  pass.Draw(3);
+  if (rmlBindGroup && rmlOverlay) {
+    pass.SetPipeline(webgpu::copy_pipeline(config.format, true));
+    pass.SetBindGroup(0, rmlBindGroup);
+    pass.Draw(3);
+  }
+  if (drawData) {
+    const wgpu::RenderPassColorAttachment overlayAttachment{
+        .view = g_hostPresentTexture.CreateView(),
+        .loadOp = wgpu::LoadOp::Load,
+        .storeOp = wgpu::StoreOp::Store,
+    };
+    const wgpu::RenderPassDescriptor overlayDescriptor{
+        .label = "Host present ImGui",
+        .colorAttachmentCount = 1,
+        .colorAttachments = &overlayAttachment,
+    };
+    auto overlay = encoder.BeginRenderPass(&overlayDescriptor);
+    overlay.SetViewport(0.f, 0.f, static_cast<float>(config.width), static_cast<float>(config.height), 0.f, 1.f);
+    imgui::render(overlay, drawData);
+    overlay.End();
+  }
+  pass.End();
+}
+}  // namespace
+#endif
+
 void end_frame() noexcept {
   ZoneScoped;
 #ifdef AURORA_ENABLE_GX
@@ -318,17 +428,24 @@ void end_frame() noexcept {
 #endif
   gfx::detail::record_xfb_present(std::move(drawData), std::move(rmlBindGroup), rmlOverlay);
   gfx::end_frame([](wgpu::CommandEncoder& encoder, std::vector<gfx::AfterSubmitCallback> callbacks) {
+    if (g_hosted) {
+      present_to_host(encoder, rmlBindGroup, rmlOverlay, drawData);
+    }
+
     constexpr wgpu::CommandBufferDescriptor cmdBufDescriptor{.label = "Redraw command buffer"};
     const auto commands = encoder.Finish(&cmdBufDescriptor);
     {
       ZoneScopedN("Queue Submit");
       g_queue.Submit(1, &commands);
     }
-    for (auto& callback : callbacks) {
-      if (callback) {
-        callback();
-      }
+    if (g_hosted && g_frameCallback != nullptr) {
+      g_frameCallback();
     }
+    webgpu::gpu_prof::after_submit();
+    for (auto& callback : callbacks) {
+      callback();
+    }
+  });
 
     TracyPlotConfig("aurora: lastVertSize", tracy::PlotFormatType::Memory, false, true, 0);
     TracyPlotConfig("aurora: lastUniformSize", tracy::PlotFormatType::Memory, false, true, 0);
@@ -361,44 +478,102 @@ void aurora_shutdown() { aurora::shutdown(); }
 const AuroraEvent* aurora_update() { return aurora::update(); }
 bool aurora_begin_frame() { return aurora::begin_frame(); }
 void aurora_end_frame() { aurora::end_frame(); }
-SDL_Window* aurora_get_window() { return aurora::window::get_sdl_window(); }
-AuroraWindowSize aurora_get_window_size() { return aurora::window::get_window_size(); }
-
-void aurora_set_surface_size(uint32_t width, uint32_t height, float scale) {
+static bool read_frame_rgba8(uint8_t* dst, uint32_t capacity, uint32_t* width, uint32_t* height, bool usePresent) {
 #ifdef AURORA_ENABLE_GX
-  if (aurora::window::surface_type() == AURORA_SURFACE_SDL_MANAGED) {
-    aurora::Log.warn("aurora_set_surface_size: use VISetWindowSize for SDL managed windows");
-    return;
-  }
-
-  const auto oldSize = aurora::gfx::efb::pending_size();
-  aurora::gfx::resize_present_target(aurora::gfx::xfb_target(), width, height, scale);
-  aurora::gfx::efb::set_display_size(width, height, scale);
-  aurora::window::queue_size_events(oldSize, aurora::gfx::efb::pending_size());
-#endif
-}
-
-bool aurora_set_surface(const AuroraSurfaceDesc* desc) {
-#ifdef AURORA_ENABLE_GX
-  std::lock_guard lock{aurora::g_surfaceChangeMutex};
-  const AuroraSurfaceDesc next = desc ? *desc : AuroraSurfaceDesc{.type = AURORA_SURFACE_HEADLESS};
-  if (!aurora::webgpu::g_device) {
+  using namespace aurora::webgpu;
+  if (dst == nullptr || width == nullptr || height == nullptr || !g_device || !g_queue) {
     return false;
   }
-
-  const auto oldSize = aurora::gfx::efb::pending_size();
-  if (!aurora::gfx::present::replace_xfb_surface(next)) {
+  webgpu::TextureWithSampler source;
+  if (usePresent) {
+    if (!aurora::g_hostPresentTexture) {
+      return false;
+    }
+    source.texture = aurora::g_hostPresentTexture;
+    source.size.width = aurora::g_hostPresentTexture.GetWidth();
+    source.size.height = aurora::g_hostPresentTexture.GetHeight();
+    source.format = g_graphicsConfig.surfaceConfiguration.format;
+  } else {
+    source = aurora::gfx::xfb_present_source();
+    if (!source.texture || source.size.width == 0 || source.size.height == 0) {
+      return false;
+    }
+  }
+  const uint32_t w = source.size.width;
+  const uint32_t h = source.size.height;
+  if (w * h * 4 > capacity) {
     return false;
   }
-
-  aurora::window::set_surface_type(next.type);
-  aurora::window::queue_size_events(oldSize, aurora::gfx::efb::pending_size());
+  const uint32_t bytesPerRow = ((w * 4 + 255) / 256) * 256;
+  const wgpu::BufferDescriptor readbackDescriptor{
+      .label = "Aurora host frame readback",
+      .usage = wgpu::BufferUsage::CopyDst | wgpu::BufferUsage::MapRead,
+      .size = static_cast<uint64_t>(bytesPerRow) * h,
+  };
+  auto readback = g_device.CreateBuffer(&readbackDescriptor);
+  auto encoder = g_device.CreateCommandEncoder();
+  const wgpu::TexelCopyTextureInfo sourceInfo{
+      .texture = source.texture,
+      .aspect = wgpu::TextureAspect::All,
+  };
+  const wgpu::TexelCopyBufferInfo destinationInfo{
+      .layout = {.bytesPerRow = bytesPerRow, .rowsPerImage = h},
+      .buffer = readback,
+  };
+  const wgpu::Extent3D size{.width = w, .height = h, .depthOrArrayLayers = 1};
+  encoder.CopyTextureToBuffer(&sourceInfo, &destinationInfo, &size);
+  const wgpu::CommandBufferDescriptor descriptor{};
+  const auto commands = encoder.Finish(&descriptor);
+  const wgpu::CommandBuffer* submitList = &commands;
+  g_queue.Submit(1, submitList);
+  bool mapped = false;
+  const auto future = readback.MapAsync(
+      wgpu::MapMode::Read, 0, readbackDescriptor.size, wgpu::CallbackMode::WaitAnyOnly,
+      [&mapped](wgpu::MapAsyncStatus status, wgpu::StringView) { mapped = status == wgpu::MapAsyncStatus::Success; });
+  g_instance.WaitAny(future, UINT64_MAX);
+  if (!mapped) {
+    return false;
+  }
+  const auto* pixels = static_cast<const uint8_t*>(readback.GetConstMappedRange());
+  const bool bgra = source.format == wgpu::TextureFormat::BGRA8Unorm ||
+                      source.format == wgpu::TextureFormat::BGRA8UnormSrgb;
+  for (uint32_t y = 0; y < h; ++y) {
+    const auto* row = pixels + static_cast<size_t>(y) * bytesPerRow;
+    auto* out = dst + static_cast<size_t>(y) * w * 4;
+    if (bgra) {
+      for (uint32_t x = 0; x < w; ++x) {
+        out[x * 4] = row[x * 4 + 2];
+        out[x * 4 + 1] = row[x * 4 + 1];
+        out[x * 4 + 2] = row[x * 4];
+        out[x * 4 + 3] = 255;
+      }
+    } else {
+      memcpy(out, row, w * 4);
+      for (uint32_t x = 0; x < w; ++x) {
+        out[x * 4 + 3] = 255;
+      }
+    }
+  }
+  readback.Unmap();
+  readback.Destroy();
+  *width = w;
+  *height = h;
   return true;
 #else
+  (void)dst;
+  (void)capacity;
+  (void)width;
+  (void)height;
   return false;
 #endif
 }
-
+bool aurora_read_frame_rgba8(uint8_t* dst, uint32_t capacity, uint32_t* width, uint32_t* height) {
+  return read_frame_rgba8(dst, capacity, width, height, false);
+}
+bool aurora_read_swapchain_rgba8(uint8_t* dst, uint32_t capacity, uint32_t* width, uint32_t* height) {
+  return read_frame_rgba8(dst, capacity, width, height, true);
+}
+void aurora_set_frame_callback(AuroraFrameCallback callback) { aurora::g_frameCallback = callback; }
 AuroraBackend aurora_get_backend() { return aurora::g_config.desiredBackend; }
 const AuroraBackend* aurora_get_available_backends(size_t* count) {
   if (count != nullptr) {

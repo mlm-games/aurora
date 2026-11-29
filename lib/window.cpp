@@ -22,6 +22,7 @@
 #include <SDL3/SDL_video.h>
 #include <SDL3/SDL_init.h>
 #include <SDL3/SDL_hints.h>
+#include <cstdlib>
 #include <SDL3/SDL_stdinc.h>
 #include <SDL3/SDL_pixels.h>
 #include <tracy/Tracy.hpp>
@@ -70,6 +71,13 @@ std::atomic_bool g_surfaceReady = true;
 #endif
 bool g_lastPaused = false;
 bool g_gotFocus = false;
+std::mutex g_hostSafeInsetsMutex;
+struct {
+  int left;
+  int top;
+  int right;
+  int bottom;
+} g_hostSafeInsets{};
 
 void retain_event_strings(SDL_Event& event) {
   switch (event.type) {
@@ -443,7 +451,7 @@ void destroy_window() {
 }
 
 void show_window() {
-  if (g_window != nullptr) {
+  if (g_window != nullptr && !g_hosted) {
     TRY_WARN(SDL_ShowWindow(g_window), "Failed to show window: {}", SDL_GetError());
   }
 }
@@ -453,6 +461,13 @@ bool initialize() {
   /* We don't want to initialize anything input related here, otherwise the add events will get lost to the void */
   TRY(SDL_SetHint(SDL_HINT_ORIENTATIONS, "LandscapeLeft LandscapeRight"), "Error setting {}: {}", SDL_HINT_ORIENTATIONS,
       SDL_GetError());
+#if defined(SDL_PLATFORM_ANDROID)
+  // Hosted: the host owns the surface, so SDL video runs on the offscreen
+  // driver. The hint has to land before the subsystem init below.
+  if (g_hosted) {
+    TRY(SDL_SetHint(SDL_HINT_VIDEO_DRIVER, "offscreen"), "Error selecting hosted video driver: {}", SDL_GetError());
+  }
+#endif
   g_initializedSubsystems = surface_type() == AURORA_SURFACE_SDL_MANAGED ? SDL_INIT_EVENTS | SDL_INIT_VIDEO
                             : surface_type() == AURORA_SURFACE_HEADLESS  ? 0
                                                                          : SDL_INIT_EVENTS;
@@ -462,6 +477,11 @@ bool initialize() {
   if (surface_type() != AURORA_SURFACE_SDL_MANAGED) {
     g_surfaceReady.store(true, std::memory_order_release);
   }
+#if defined(SDL_PLATFORM_ANDROID)
+  if (g_hosted) {
+    g_surfaceReady.store(true, std::memory_order_release);
+  }
+#endif
   time::internal::set_pause_reason(time::internal::PauseReason::Surface,
                                    !g_surfaceReady.load(std::memory_order_acquire));
 
@@ -586,7 +606,15 @@ AuroraWindowSize refresh_window_size() {
     }
   }
 
-  const float scale = SDL_GetWindowDisplayScale(g_window);
+  float scale = SDL_GetWindowDisplayScale(g_window);
+  if (g_hosted) {
+    if (const char* density = std::getenv("DUSK_HOST_DISPLAY_SCALE")) {
+      const float hostedScale = std::strtof(density, nullptr);
+      if (std::isfinite(hostedScale) && hostedScale > 0.f) {
+        scale = hostedScale;
+      }
+    }
+  }
   return {
       .width = static_cast<uint32_t>(width),
       .height = static_cast<uint32_t>(height),
@@ -631,6 +659,30 @@ void set_surface_type(AuroraSurfaceType type) noexcept { g_surfaceType.store(typ
 
 SDL_Renderer* get_sdl_renderer() { return g_renderer; }
 
+bool get_safe_area(SDL_Rect& area) {
+  if (!g_hosted) {
+    return SDL_GetWindowSafeArea(g_window, &area);
+  }
+  int width = 0;
+  int height = 0;
+  if (!SDL_GetWindowSize(g_window, &width, &height)) {
+    return false;
+  }
+  std::lock_guard lock{g_hostSafeInsetsMutex};
+  area = {
+      .x = g_hostSafeInsets.left,
+      .y = g_hostSafeInsets.top,
+      .w = std::max(0, width - g_hostSafeInsets.left - g_hostSafeInsets.right),
+      .h = std::max(0, height - g_hostSafeInsets.top - g_hostSafeInsets.bottom),
+  };
+  return true;
+}
+
+void set_host_safe_insets(int left, int top, int right, int bottom) {
+  std::lock_guard lock{g_hostSafeInsetsMutex};
+  g_hostSafeInsets = {left, top, right, bottom};
+}
+
 bool is_paused() noexcept {
   if (surface_type() != AURORA_SURFACE_SDL_MANAGED || !g_window) {
     return false;
@@ -644,6 +696,9 @@ bool is_paused() noexcept {
     return true;
   }
   const auto flags = SDL_GetWindowFlags(g_window);
+  if (g_hosted) {
+    return false;
+  }
   if ((flags & SDL_WINDOW_HIDDEN) != 0u) {
     return true;
   }

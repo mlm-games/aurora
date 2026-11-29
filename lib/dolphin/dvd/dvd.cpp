@@ -5,6 +5,7 @@
 #include <dolphin/os.h>
 #include <nod.h>
 #include <SDL3/SDL_iostream.h>
+#include <SDL3/SDL_stdinc.h>
 #include <tracy/Tracy.hpp>
 
 #include <atomic>
@@ -163,6 +164,124 @@ void sdlStreamClose(void* userData) {
   }
   SDL_CloseIO(io);
 }
+
+#if defined(SDL_PLATFORM_ANDROID)
+#include <SDL3/SDL_system.h>
+#include <jni.h>
+
+#include <cerrno>
+#include <sys/stat.h>
+#include <unistd.h>
+
+struct AndroidDiscStream {
+  int fd = -1;
+};
+
+int64_t androidDiscReadAt(void* userData, uint64_t offset, void* out, size_t len) {
+  auto* stream = static_cast<AndroidDiscStream*>(userData);
+  if (stream == nullptr || out == nullptr || stream->fd < 0) {
+    return -1;
+  }
+  const off_t result = lseek(stream->fd, static_cast<off_t>(offset), SEEK_SET);
+  if (result < 0) {
+    return -1;
+  }
+  size_t total = 0;
+  auto* dst = static_cast<uint8_t*>(out);
+  while (total < len) {
+    const ssize_t read = ::read(stream->fd, dst + total, len - total);
+    if (read < 0 && errno == EINTR) {
+      continue;
+    }
+    if (read <= 0) {
+      break;
+    }
+    total += static_cast<size_t>(read);
+  }
+  return static_cast<int64_t>(total);
+}
+
+int64_t androidDiscLen(void* userData) {
+  auto* stream = static_cast<AndroidDiscStream*>(userData);
+  struct stat info{};
+  if (stream == nullptr || stream->fd < 0 || fstat(stream->fd, &info) != 0) {
+    return -1;
+  }
+  return info.st_size;
+}
+
+void androidDiscClose(void* userData) {
+  auto* stream = static_cast<AndroidDiscStream*>(userData);
+  if (stream == nullptr) {
+    return;
+  }
+  if (stream->fd >= 0) {
+    close(stream->fd);
+  }
+  delete stream;
+}
+
+SDL_IOStream* openAndroidContentUri(const char* uri) {
+  auto* env = static_cast<JNIEnv*>(SDL_GetAndroidJNIEnv());
+  auto* activity = static_cast<jobject>(SDL_GetAndroidActivity());
+  if (env == nullptr || activity == nullptr) {
+    return nullptr;
+  }
+  jclass activityClass = env->GetObjectClass(activity);
+  jmethodID method = env->GetMethodID(activityClass, "openUriFileDescriptor", "(Ljava/lang/String;Ljava/lang/String;)I");
+  if (method == nullptr) {
+    env->ExceptionClear();
+    return nullptr;
+  }
+  jstring path = env->NewStringUTF(uri);
+  jstring mode = env->NewStringUTF("r");
+  const jint fd = env->CallIntMethod(activity, method, path, mode);
+  env->DeleteLocalRef(path);
+  env->DeleteLocalRef(mode);
+  if (env->ExceptionCheck()) {
+    env->ExceptionClear();
+    return nullptr;
+  }
+  if (fd < 0) {
+    return nullptr;
+  }
+  auto* stream = new AndroidDiscStream{fd};
+  SDL_IOStreamInterface iface{};
+  SDL_INIT_INTERFACE(&iface);
+  iface.size = [](void* userData) -> Sint64 { return androidDiscLen(userData); };
+  iface.seek = [](void* userData, Sint64 offset, SDL_IOWhence whence) -> Sint64 {
+    int origin = SEEK_SET;
+    if (whence == SDL_IO_SEEK_CUR) {
+      origin = SEEK_CUR;
+    } else if (whence == SDL_IO_SEEK_END) {
+      origin = SEEK_END;
+    }
+    auto* state = static_cast<AndroidDiscStream*>(userData);
+    return lseek(state->fd, static_cast<off_t>(offset), origin);
+  };
+  iface.read = [](void* userData, void* out, size_t len, SDL_IOStatus* status) -> size_t {
+    auto* state = static_cast<AndroidDiscStream*>(userData);
+    size_t total = 0;
+    auto* dst = static_cast<uint8_t*>(out);
+    while (total < len) {
+      const ssize_t count = ::read(state->fd, dst + total, len - total);
+      if (count < 0 && errno == EINTR) {
+        continue;
+      }
+      if (count <= 0) {
+        if (count < 0) {
+          *status = SDL_IO_STATUS_ERROR;
+        }
+        break;
+      }
+      total += static_cast<size_t>(count);
+    }
+    return total;
+  };
+  iface.close = [](void* userData) -> bool { androidDiscClose(userData); return true; };
+  return SDL_OpenIO(&iface, stream);
+}
+#endif
 
 bool nameEqualsIgnoreCase(const std::string& lhs, const char* rhs, size_t rhsLen) {
   return aurora::dvd::impl::nameEqualsIgnoreCase(lhs, std::string_view(rhs, rhsLen));
@@ -651,7 +770,15 @@ bool aurora_dvd_open(const char* disc_path) {
   s_worker.stop();
   clearState();
 
-  SDL_IOStream* io = SDL_IOFromFile(disc_path, "rb");
+  SDL_IOStream* io = nullptr;
+#if defined(SDL_PLATFORM_ANDROID)
+  if (SDL_strncmp(disc_path, "content://", 10) == 0) {
+    io = openAndroidContentUri(disc_path);
+  } else
+#endif
+  {
+    io = SDL_IOFromFile(disc_path, "rb");
+  }
   if (io == nullptr) {
     return false;
   }

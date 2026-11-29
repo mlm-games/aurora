@@ -180,6 +180,7 @@ ALWAYS_INLINE constexpr auto underlying(T value) noexcept -> std::underlying_typ
 
 namespace aurora {
 extern AuroraConfig g_config;
+extern bool g_hosted;
 extern uint32_t g_sdlCustomEventsStart;
 extern char g_gameName[4];
 
