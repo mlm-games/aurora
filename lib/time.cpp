@@ -1,3 +1,5 @@
+#include <cstdlib>
+
 #include <aurora/time.hpp>
 
 #include "time_internal.hpp"
@@ -59,6 +61,12 @@ game_clock::time_point game_clock::now() noexcept {
   return game_now_locked(clockState, get_native_now());
 }
 
+uint32_t get_pause_reasons() noexcept {
+  auto& clockState = state();
+  std::shared_lock lock{clockState.mutex};
+  return clockState.pauseReasons;
+}
+
 void set_scale(const float scale) noexcept {
   if (!std::isfinite(scale) || scale < 0.0f) {
     return;
@@ -84,6 +92,9 @@ float scale() noexcept {
 namespace internal {
 
 void set_pause_reason(const PauseReason reason, const bool paused) noexcept {
+  if (paused && std::getenv("DUSK_IGNORE_PAUSE") != nullptr) {
+    return;
+  }
   auto& clockState = state();
   std::unique_lock lock{clockState.mutex};
   const auto mask = static_cast<uint32_t>(reason);
