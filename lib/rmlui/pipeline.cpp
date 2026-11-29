@@ -1,3 +1,5 @@
+#include <cstdlib>
+
 #include "pipeline.hpp"
 
 #include "../gfx/encoding.hpp"
@@ -746,6 +748,9 @@ const std::string_view vertex_source(VertexLayoutKind kind) {
 } // namespace
 
 void initialize_pipeline() {
+  if (std::getenv("DUSK_SKIP_RMLUI_PIPELINE") != nullptr) {
+    return;
+  }
   constexpr std::array commonEntries{
       wgpu::BindGroupLayoutEntry{
           .binding = 0,
@@ -878,6 +883,9 @@ gfx::BindGroupRef uniform_bind_group_ref() {
 }
 
 wgpu::RenderPipeline create_pipeline(const PipelineConfig& config) {
+  if (std::getenv("DUSK_SKIP_RMLUI_PIPELINE") != nullptr) {
+    return {};
+  }
   ZoneScoped;
   const auto kind = static_cast<PipelineKind>(config.kind);
   const auto vertexLayoutKind = static_cast<VertexLayoutKind>(config.vertexLayout);

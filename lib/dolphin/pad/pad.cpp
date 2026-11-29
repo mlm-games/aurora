@@ -8,6 +8,8 @@
 #include <dolphin/pad.h>
 
 #include <algorithm>
+#include <cstdio>
+#include <cstdlib>
 #include <array>
 #include <cmath>
 #include <ranges>
@@ -195,6 +197,41 @@ u32 PADRead(PADStatus* status) {
         SDL_SetGamepadLED(controller->m_controller, controller->m_ledRed, controller->m_ledGreen,
                           controller->m_ledBlue);
         controller->m_isColorDirty = false;
+      }
+    }
+  }
+  if (const char* path = std::getenv("DUSK_CORE_STATE_LOG"); path != nullptr) {
+    const PADStatus& state = status[0];
+    uint32_t buttons = 0;
+    if (state.button & PAD_BUTTON_A) buttons |= 1u << 0;
+    if (state.button & PAD_BUTTON_B) buttons |= 1u << 1;
+    if (state.button & PAD_BUTTON_X) buttons |= 1u << 2;
+    if (state.button & PAD_BUTTON_Y) buttons |= 1u << 3;
+    if (state.button & PAD_TRIGGER_L) buttons |= 1u << 4;
+    if (state.button & PAD_TRIGGER_R) buttons |= 1u << 5;
+    if (state.button & PAD_TRIGGER_Z) buttons |= 1u << 6;
+    if (state.button & PAD_BUTTON_START) buttons |= 1u << 7;
+    if (state.button & PAD_BUTTON_UP) buttons |= 1u << 8;
+    if (state.button & PAD_BUTTON_DOWN) buttons |= 1u << 9;
+    if (state.button & PAD_BUTTON_LEFT) buttons |= 1u << 10;
+    if (state.button & PAD_BUTTON_RIGHT) buttons |= 1u << 11;
+    static uint32_t last_buttons = 0;
+    static int8_t last_x = 0;
+    static int8_t last_y = 0;
+    static uint8_t last_l = 0;
+    static uint8_t last_r = 0;
+    if (buttons != last_buttons || state.stickX != last_x || state.stickY != last_y ||
+        state.triggerLeft != last_l || state.triggerRight != last_r) {
+      last_buttons = buttons;
+      last_x = state.stickX;
+      last_y = state.stickY;
+      last_l = state.triggerLeft;
+      last_r = state.triggerRight;
+      if (FILE* file = std::fopen(path, "a"); file != nullptr) {
+        std::fprintf(file, "buttons=%u stick_x=%d stick_y=%d trigger_l=%u trigger_r=%u\n",
+                     buttons, static_cast<int>(state.stickX), static_cast<int>(state.stickY),
+                     static_cast<unsigned>(state.triggerLeft), static_cast<unsigned>(state.triggerRight));
+        std::fclose(file);
       }
     }
   }

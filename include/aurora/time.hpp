@@ -37,5 +37,6 @@ using wall_clock = std::chrono::system_clock;
 void set_scale(float scale) noexcept;
 
 float scale() noexcept;
+uint32_t get_pause_reasons() noexcept;
 
 } // namespace aurora::time
