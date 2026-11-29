@@ -5,6 +5,7 @@
 
 struct SDL_Window;
 struct SDL_Renderer;
+struct SDL_Rect;
 
 namespace aurora::window {
 
@@ -38,6 +39,8 @@ AuroraWindowSize get_window_size();
 const AuroraEvent* poll_events();
 SDL_Window* get_sdl_window();
 SDL_Renderer* get_sdl_renderer();
+bool get_safe_area(SDL_Rect& area);
+void set_host_safe_insets(int left, int top, int right, int bottom);
 bool is_paused() noexcept;
 bool is_presentable() noexcept;
 void set_surface_ready(bool ready) noexcept;

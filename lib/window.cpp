@@ -17,6 +17,7 @@
 #include <SDL3/SDL_video.h>
 #include <SDL3/SDL_init.h>
 #include <SDL3/SDL_hints.h>
+#include <cstdlib>
 #include <SDL3/SDL_stdinc.h>
 #include <SDL3/SDL_pixels.h>
 #include <tracy/Tracy.hpp>
@@ -30,6 +31,7 @@ extern "C" void Android_UnlockActivityMutex(void);
 #include <algorithm>
 #include <atomic>
 #include <deque>
+#include <mutex>
 #include <string>
 #include <vector>
 
@@ -56,6 +58,13 @@ std::atomic_bool g_surfaceReady = true;
 #endif
 bool g_lastPaused = false;
 bool g_gotFocus = false;
+std::mutex g_hostSafeInsetsMutex;
+struct {
+  int left;
+  int top;
+  int right;
+  int bottom;
+} g_hostSafeInsets{};
 
 void retain_event_strings(SDL_Event& event) {
   switch (event.type) {
@@ -400,7 +409,7 @@ void destroy_window() {
 }
 
 void show_window() {
-  if (g_window != nullptr) {
+  if (g_window != nullptr && !g_hosted) {
     TRY_WARN(SDL_ShowWindow(g_window), "Failed to show window: {}", SDL_GetError());
   }
 }
@@ -409,6 +418,12 @@ bool initialize() {
   /* We don't want to initialize anything input related here, otherwise the add events will get lost to the void */
   TRY(SDL_SetHint(SDL_HINT_ORIENTATIONS, "LandscapeLeft LandscapeRight"), "Error setting {}: {}", SDL_HINT_ORIENTATIONS,
       SDL_GetError());
+#if defined(SDL_PLATFORM_ANDROID)
+  if (g_hosted) {
+    TRY(SDL_SetHint(SDL_HINT_VIDEO_DRIVER, "offscreen"), "Error selecting hosted video driver: {}", SDL_GetError());
+    g_surfaceReady.store(true, std::memory_order_release);
+  }
+#endif
   TRY(SDL_InitSubSystem(SDL_INIT_EVENTS | SDL_INIT_VIDEO), "Error initializing SDL: {}", SDL_GetError());
   time::internal::set_pause_reason(time::internal::PauseReason::Surface,
                                    !g_surfaceReady.load(std::memory_order_acquire));
@@ -472,7 +487,15 @@ AuroraWindowSize get_window_size() {
     }
   }
 
-  const float scale = SDL_GetWindowDisplayScale(g_window);
+  float scale = SDL_GetWindowDisplayScale(g_window);
+  if (g_hosted) {
+    if (const char* density = std::getenv("DUSK_HOST_DISPLAY_SCALE")) {
+      const float hostedScale = std::strtof(density, nullptr);
+      if (std::isfinite(hostedScale) && hostedScale > 0.f) {
+        scale = hostedScale;
+      }
+    }
+  }
   return {
       .width = static_cast<uint32_t>(width),
       .height = static_cast<uint32_t>(height),
@@ -488,11 +511,38 @@ SDL_Window* get_sdl_window() { return g_window; }
 
 SDL_Renderer* get_sdl_renderer() { return g_renderer; }
 
+bool get_safe_area(SDL_Rect& area) {
+  if (!g_hosted) {
+    return SDL_GetWindowSafeArea(g_window, &area);
+  }
+  int width = 0;
+  int height = 0;
+  if (!SDL_GetWindowSize(g_window, &width, &height)) {
+    return false;
+  }
+  std::lock_guard lock{g_hostSafeInsetsMutex};
+  area = {
+      .x = g_hostSafeInsets.left,
+      .y = g_hostSafeInsets.top,
+      .w = std::max(0, width - g_hostSafeInsets.left - g_hostSafeInsets.right),
+      .h = std::max(0, height - g_hostSafeInsets.top - g_hostSafeInsets.bottom),
+  };
+  return true;
+}
+
+void set_host_safe_insets(int left, int top, int right, int bottom) {
+  std::lock_guard lock{g_hostSafeInsetsMutex};
+  g_hostSafeInsets = {left, top, right, bottom};
+}
+
 bool is_paused() noexcept {
   if (!is_presentable()) {
     return true;
   }
   const auto flags = SDL_GetWindowFlags(g_window);
+  if (g_hosted) {
+    return false;
+  }
   if ((flags & SDL_WINDOW_HIDDEN) != 0u) {
     return true;
   }

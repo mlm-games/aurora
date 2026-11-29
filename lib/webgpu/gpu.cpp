@@ -1,5 +1,7 @@
 #include "gpu.hpp"
 
+#include <cstdlib>
+
 #include <algorithm>
 #include <atomic>
 #include <array>
@@ -811,7 +813,7 @@ bool initialize(AuroraBackend auroraBackend, bool allowCpu) {
   g_dawnInstance->EnableBackendValidation(backend != WGPUBackendType::D3D12);
 #endif
 
-  if (!create_surface()) {
+  if (!g_hosted && !create_surface()) {
     return false;
   }
   {
@@ -865,7 +867,8 @@ bool initialize(AuroraBackend auroraBackend, bool allowCpu) {
   if (adapterName.IsUndefined()) {
     adapterName = wgpu::StringView("Unknown");
   }
-  if (!allowCpu && g_adapterInfo.adapterType == wgpu::AdapterType::CPU && backend != wgpu::BackendType::Null) {
+  const bool allowCpuHost = allowCpu || std::getenv("DUSK_ALLOW_CPU_ADAPTER") != nullptr;
+  if (!allowCpuHost && g_adapterInfo.adapterType == wgpu::AdapterType::CPU && backend != wgpu::BackendType::Null) {
     Log.warn("Ignoring CPU adapter: {}", adapterName);
     g_adapterInfo = {};
     g_adapter = {};
@@ -1046,22 +1049,22 @@ bool initialize(AuroraBackend auroraBackend, bool allowCpu) {
   }
   g_queue = g_device.GetQueue();
 
-  const wgpu::Status status = g_surface.GetCapabilities(g_adapter, &g_surfaceCapabilities);
-  if (status != wgpu::Status::Success) {
-    Log.error("Failed to get surface capabilities: {}", magic_enum::enum_name(status));
-    return false;
+  auto surfaceFormat = wgpu::TextureFormat::BGRA8Unorm;
+  auto presentMode = wgpu::PresentMode::Fifo;
+  if (!g_hosted) {
+    const wgpu::Status status = g_surface.GetCapabilities(g_adapter, &g_surfaceCapabilities);
+    if (status != wgpu::Status::Success) {
+      Log.error("Failed to get surface capabilities: {}", magic_enum::enum_name(status));
+      return false;
+    }
+    if (g_surfaceCapabilities.formatCount == 0 || g_surfaceCapabilities.presentModeCount == 0) {
+      Log.error("Surface has no formats or present modes");
+      return false;
+    }
+    surfaceFormat = best_surface_format();
+    presentMode = select_present_mode(g_surfaceCapabilities);
   }
-  if (g_surfaceCapabilities.formatCount == 0) {
-    Log.error("Surface has no formats");
-    return false;
-  }
-  if (g_surfaceCapabilities.presentModeCount == 0) {
-    Log.error("Surface has no present modes");
-    return false;
-  }
-  auto surfaceFormat = best_surface_format();
   g_vsyncEnabled.store(g_config.vsync, std::memory_order_release);
-  auto presentMode = select_present_mode(g_surfaceCapabilities);
   Log.info("Using surface format {}, present mode {}", magic_enum::enum_name(surfaceFormat),
            magic_enum::enum_name(presentMode));
   const auto size = window::get_window_size();
@@ -1121,7 +1124,7 @@ void release_surface() noexcept {
 
 static void resize_swapchain_internal(uint32_t width, uint32_t height, uint32_t nativeWidth, uint32_t nativeHeight,
                                       bool force) {
-  if (!g_surface || !g_device || width == 0 || height == 0 || nativeHeight == 0 || nativeWidth == 0) {
+  if ((!g_hosted && !g_surface) || !g_device || width == 0 || height == 0 || nativeHeight == 0 || nativeWidth == 0) {
     return;
   }
   const bool sizeChanged = g_graphicsConfig.surfaceConfiguration.width != nativeWidth ||
@@ -1138,7 +1141,7 @@ static void resize_swapchain_internal(uint32_t width, uint32_t height, uint32_t 
   g_graphicsConfig.surfaceConfiguration.height = nativeHeight;
   auto surfaceConfiguration = g_graphicsConfig.surfaceConfiguration;
   surfaceConfiguration.device = g_device;
-  {
+  if (g_surface) {
     window::SurfaceLock surfaceLock;
     g_surface.Configure(&surfaceConfiguration);
   }
@@ -1163,7 +1166,7 @@ bool refresh_surface(bool recreate) {
     }
     return false;
   }
-  if ((!g_surface || recreate) && !create_surface()) {
+  if (!g_hosted && (!g_surface || recreate) && !create_surface()) {
     return false;
   }
   uint32_t width = g_graphicsConfig.surfaceConfiguration.width;
@@ -1191,6 +1194,9 @@ void resize_swapchain(uint32_t width, uint32_t height, uint32_t nativeWidth, uin
 
 void aurora_enable_vsync(const bool enabled) {
   aurora::webgpu::g_vsyncEnabled.store(enabled, std::memory_order_release);
+  if (aurora::g_hosted) {
+    return;
+  }
   aurora::webgpu::g_graphicsConfig.surfaceConfiguration.presentMode =
       aurora::webgpu::select_present_mode(aurora::webgpu::g_surfaceCapabilities);
   aurora::window::push_custom_event(aurora::window::CustomEvent::RefreshSurface);

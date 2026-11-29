@@ -1,5 +1,8 @@
 #include <aurora/aurora.h>
+#include <aurora/aurora_readback.h>
 #include <aurora/time.hpp>
+
+#include <cstring>
 
 #ifdef AURORA_ENABLE_GX
 #include "gfx/resources.hpp"
@@ -32,7 +35,10 @@
 #include "tracy/Tracy.hpp"
 
 namespace aurora {
+AuroraFrameCallback g_frameCallback = nullptr;
+wgpu::Texture g_hostPresentTexture;
 AuroraConfig g_config;
+bool g_hosted = false;
 uint32_t g_sdlCustomEventsStart;
 char g_gameName[4];
 
@@ -98,6 +104,7 @@ bool g_initialFrame = false;
 
 AuroraInfo initialize(int argc, char* argv[], const AuroraConfig& config) noexcept {
   g_config = config;
+  g_hosted = std::getenv("DUSK_HOST_HIDDEN") != nullptr;
   Log.info("Aurora initializing");
   log_system_information();
   if (g_config.appName == nullptr) {
@@ -214,6 +221,7 @@ void shutdown() noexcept {
   rmlui::shutdown();
 #endif
   imgui::shutdown();
+  g_hostPresentTexture = {};
   gfx::shutdown();
   webgpu::shutdown();
 #endif
@@ -244,7 +252,7 @@ bool begin_frame() noexcept {
     if (window::is_paused()) {
       return false;
     }
-    if (!g_surface) {
+    if (!g_hosted && !g_surface) {
       webgpu::refresh_surface(true);
       if (!g_surface) {
         return false;
@@ -291,7 +299,21 @@ void end_frame() noexcept {
     wgpu::Texture currentTexture;
     wgpu::TextureView currentView;
     auto surfaceStatus = wgpu::SurfaceGetCurrentTextureStatus::Error;
-    {
+    if (g_hosted) {
+      const auto& config = webgpu::g_graphicsConfig.surfaceConfiguration;
+      if (!g_hostPresentTexture || g_hostPresentTexture.GetWidth() != config.width ||
+          g_hostPresentTexture.GetHeight() != config.height) {
+        const wgpu::TextureDescriptor descriptor{
+            .label = "Aurora host presentation",
+            .usage = wgpu::TextureUsage::RenderAttachment | wgpu::TextureUsage::CopySrc,
+            .size = {config.width, config.height, 1},
+            .format = config.format,
+        };
+        g_hostPresentTexture = g_device.CreateTexture(&descriptor);
+      }
+      currentTexture = g_hostPresentTexture;
+      currentView = currentTexture.CreateView();
+    } else {
       window::SurfaceLock surfaceLock;
       if (window::is_presentable() && g_surface) {
         ZoneScopedN("Acquire texture");
@@ -300,6 +322,7 @@ void end_frame() noexcept {
         surfaceStatus = surfaceTexture.status;
         if (surfaceStatus == wgpu::SurfaceGetCurrentTextureStatus::SuccessOptimal) {
           currentTexture = std::move(surfaceTexture.texture);
+          g_hostPresentTexture = currentTexture;
           currentView = currentTexture.CreateView();
         }
       }
@@ -374,7 +397,12 @@ void end_frame() noexcept {
       g_queue.Submit(1, &buffer);
     }
     webgpu::gpu_prof::after_submit();
-    if (canPresent && g_surface) {
+    if (g_frameCallback != nullptr) {
+      g_frameCallback();
+    }
+    if (g_hosted && canPresent) {
+      gfx::after_present();
+    } else if (canPresent && g_surface) {
       ZoneScopedN("Present");
       wgpu::ConvertibleStatus status = wgpu::Status::Error;
       {
@@ -454,6 +482,96 @@ void aurora_shutdown() { aurora::shutdown(); }
 const AuroraEvent* aurora_update() { return aurora::update(); }
 bool aurora_begin_frame() { return aurora::begin_frame(); }
 void aurora_end_frame() { aurora::end_frame(); }
+static bool read_frame_rgba8(uint8_t* dst, uint32_t capacity, uint32_t* width, uint32_t* height, bool usePresent) {
+#ifdef AURORA_ENABLE_GX
+  using namespace aurora::webgpu;
+  if (dst == nullptr || width == nullptr || height == nullptr || !g_device || !g_queue) {
+    return false;
+  }
+  const auto& source = present_source();
+  if (usePresent && !aurora::g_hostPresentTexture) {
+    return false;
+  }
+  if (!usePresent && (!source.texture || source.size.width == 0 || source.size.height == 0)) {
+    return false;
+  }
+  const uint32_t w = usePresent ? aurora::g_hostPresentTexture.GetWidth() : source.size.width;
+  const uint32_t h = usePresent ? aurora::g_hostPresentTexture.GetHeight() : source.size.height;
+  if (w * h * 4 > capacity) {
+    return false;
+  }
+  const uint32_t bytesPerRow = ((w * 4 + 255) / 256) * 256;
+  const wgpu::BufferDescriptor readbackDescriptor{
+      .label = "Aurora host frame readback",
+      .usage = wgpu::BufferUsage::CopyDst | wgpu::BufferUsage::MapRead,
+      .size = static_cast<uint64_t>(bytesPerRow) * h,
+  };
+  auto readback = g_device.CreateBuffer(&readbackDescriptor);
+  auto encoder = g_device.CreateCommandEncoder();
+  const wgpu::TexelCopyTextureInfo sourceInfo{
+      .texture = usePresent ? aurora::g_hostPresentTexture : source.texture,
+      .aspect = wgpu::TextureAspect::All,
+  };
+  const wgpu::TexelCopyBufferInfo destinationInfo{
+      .layout = {.bytesPerRow = bytesPerRow, .rowsPerImage = h},
+      .buffer = readback,
+  };
+  const wgpu::Extent3D size{.width = w, .height = h, .depthOrArrayLayers = 1};
+  encoder.CopyTextureToBuffer(&sourceInfo, &destinationInfo, &size);
+  const wgpu::CommandBufferDescriptor descriptor{};
+  const auto commands = encoder.Finish(&descriptor);
+  const wgpu::CommandBuffer* submitList = &commands;
+  g_queue.Submit(1, submitList);
+  bool mapped = false;
+  const auto future = readback.MapAsync(
+      wgpu::MapMode::Read, 0, readbackDescriptor.size, wgpu::CallbackMode::WaitAnyOnly,
+      [&mapped](wgpu::MapAsyncStatus status, wgpu::StringView) { mapped = status == wgpu::MapAsyncStatus::Success; });
+  g_instance.WaitAny(future, UINT64_MAX);
+  if (!mapped) {
+    return false;
+  }
+  const auto* pixels = static_cast<const uint8_t*>(readback.GetConstMappedRange());
+  const bool bgra = usePresent ? (g_graphicsConfig.surfaceConfiguration.format == wgpu::TextureFormat::BGRA8Unorm ||
+                                   g_graphicsConfig.surfaceConfiguration.format == wgpu::TextureFormat::BGRA8UnormSrgb)
+                               : (source.format == wgpu::TextureFormat::BGRA8Unorm ||
+                                  source.format == wgpu::TextureFormat::BGRA8UnormSrgb);
+  for (uint32_t y = 0; y < h; ++y) {
+    const auto* row = pixels + static_cast<size_t>(y) * bytesPerRow;
+    auto* out = dst + static_cast<size_t>(y) * w * 4;
+    if (bgra) {
+      for (uint32_t x = 0; x < w; ++x) {
+        out[x * 4] = row[x * 4 + 2];
+        out[x * 4 + 1] = row[x * 4 + 1];
+        out[x * 4 + 2] = row[x * 4];
+        out[x * 4 + 3] = 255;
+      }
+    } else {
+      memcpy(out, row, w * 4);
+      for (uint32_t x = 0; x < w; ++x) {
+        out[x * 4 + 3] = 255;
+      }
+    }
+  }
+  readback.Unmap();
+  readback.Destroy();
+  *width = w;
+  *height = h;
+  return true;
+#else
+  (void)dst;
+  (void)capacity;
+  (void)width;
+  (void)height;
+  return false;
+#endif
+}
+bool aurora_read_frame_rgba8(uint8_t* dst, uint32_t capacity, uint32_t* width, uint32_t* height) {
+  return read_frame_rgba8(dst, capacity, width, height, false);
+}
+bool aurora_read_swapchain_rgba8(uint8_t* dst, uint32_t capacity, uint32_t* width, uint32_t* height) {
+  return read_frame_rgba8(dst, capacity, width, height, true);
+}
+void aurora_set_frame_callback(AuroraFrameCallback callback) { aurora::g_frameCallback = callback; }
 AuroraBackend aurora_get_backend() { return aurora::g_config.desiredBackend; }
 const AuroraBackend* aurora_get_available_backends(size_t* count) {
   if (count != nullptr) {

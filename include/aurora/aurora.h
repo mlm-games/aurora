@@ -139,6 +139,8 @@ void aurora_set_resampler(AuroraSampler sampler);
 /** Sets the clock timescale. Default 1.0f. 0.0f is paused. Range 0.0f-16.0f. */
 void aurora_set_timescale(float scale);
 
+typedef void (*AuroraFrameCallback)();
+void aurora_set_frame_callback(AuroraFrameCallback callback);
 AuroraBackend aurora_get_backend();
 const AuroraBackend* aurora_get_available_backends(size_t* count);
 float aurora_get_timescale();
