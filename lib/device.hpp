@@ -17,6 +17,7 @@ bool accel(float* data, int n_values) noexcept;
 
 SDL_Sensor* sensor(SDL_SensorType type) noexcept;
 void rotate_sensor(float* data, int count) noexcept;
+void set_sensor_orientation(int natural_quarter_turns, int current_quarter_turns) noexcept;
 void shutdown() noexcept;
 
 } // namespace aurora::device
