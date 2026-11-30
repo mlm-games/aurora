@@ -13,6 +13,8 @@ bool gyro(float* data, int n_values) noexcept;
 bool accel_available() noexcept;
 bool accel(float* data, int n_values) noexcept;
 
+void set_sensor_orientation(int natural_quarter_turns, int current_quarter_turns) noexcept;
+
 void shutdown() noexcept;
 
 } // namespace aurora::device

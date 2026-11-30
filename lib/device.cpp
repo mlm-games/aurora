@@ -108,18 +108,24 @@ int orientation_quarter_turns(const SDL_DisplayOrientation orientation) noexcept
   }
 }
 
+int g_host_natural_orientation = -1;
+int g_host_current_orientation = -1;
+
 void rotate_sensor_to_display(float* data, const int n_values) noexcept {
   if (n_values < 2) {
     return;
   }
 
-  const SDL_DisplayID display = SDL_GetPrimaryDisplay();
-  if (display == 0) {
-    return;
+  int natural = g_host_natural_orientation;
+  int current = g_host_current_orientation;
+  if (natural < 0 || current < 0) {
+    const SDL_DisplayID display = SDL_GetPrimaryDisplay();
+    if (display == 0) {
+      return;
+    }
+    natural = orientation_quarter_turns(SDL_GetNaturalDisplayOrientation(display));
+    current = orientation_quarter_turns(SDL_GetCurrentDisplayOrientation(display));
   }
-
-  const int natural = orientation_quarter_turns(SDL_GetNaturalDisplayOrientation(display));
-  const int current = orientation_quarter_turns(SDL_GetCurrentDisplayOrientation(display));
   if (natural < 0 || current < 0) {
     return;
   }
@@ -222,6 +228,11 @@ bool accel_available() noexcept { return open_sensor(SDL_SENSOR_ACCEL, g_accel) 
 
 bool accel(float* data, const int n_values) noexcept {
   return read_sensor_data(SDL_SENSOR_ACCEL, g_accel, data, n_values);
+}
+
+void set_sensor_orientation(const int natural_quarter_turns, const int current_quarter_turns) noexcept {
+  g_host_natural_orientation = natural_quarter_turns;
+  g_host_current_orientation = current_quarter_turns;
 }
 
 void shutdown() noexcept {
