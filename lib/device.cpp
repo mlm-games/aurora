@@ -1,5 +1,7 @@
 #include "device.hpp"
 
+#include "internal.hpp"
+
 #include <cstdlib>
 #include <algorithm>
 #include <string_view>
@@ -111,6 +113,7 @@ int orientation_quarter_turns(const SDL_DisplayOrientation orientation) noexcept
 
 int g_host_natural_orientation = -1;
 int g_host_current_orientation = -1;
+HostRumbleCallback g_hostRumble = nullptr;
 
 void rotate_sensor_to_display(float* data, const int n_values) noexcept {
   if (n_values < 2) {
@@ -180,8 +183,17 @@ void close_sensor(SDL_Sensor*& sensor) noexcept {
 #if defined(SDL_PLATFORM_ANDROID)
 bool rumble_available() noexcept { return open_haptic(); }
 
+void set_host_rumble(HostRumbleCallback callback) noexcept { g_hostRumble = callback; }
+
 void rumble(const uint16_t low_freq_intensity, const uint16_t high_freq_intensity,
             const uint16_t duration_ms) noexcept {
+  if (g_hosted && g_hostRumble != nullptr) {
+    // SDL's Android haptic backend never reaches the device vibrator: it opens
+    // the VIBRATOR_SERVICE pseudo device, and hapticRumble looks it up as an
+    // InputDevice, which 999999 is not. The host owns the vibrator instead.
+    g_hostRumble(low_freq_intensity, high_freq_intensity, duration_ms);
+    return;
+  }
   if (!open_haptic()) {
     return;
   }

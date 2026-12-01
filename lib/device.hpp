@@ -15,6 +15,9 @@ bool accel(float* data, int n_values) noexcept;
 
 void set_sensor_orientation(int natural_quarter_turns, int current_quarter_turns) noexcept;
 
+using HostRumbleCallback = void (*)(uint16_t lowFreq, uint16_t highFreq, uint16_t durationMs);
+void set_host_rumble(HostRumbleCallback callback) noexcept;
+
 void shutdown() noexcept;
 
 } // namespace aurora::device
