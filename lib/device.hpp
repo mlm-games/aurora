@@ -2,6 +2,8 @@
 
 #include <cstdint>
 
+#include <SDL3/SDL_sensor.h>
+
 namespace aurora::device {
 
 bool rumble_available() noexcept;
@@ -17,6 +19,7 @@ void set_sensor_orientation(int natural_quarter_turns, int current_quarter_turns
 
 using HostRumbleCallback = void (*)(uint16_t lowFreq, uint16_t highFreq, uint16_t durationMs);
 void set_host_rumble(HostRumbleCallback callback) noexcept;
+void set_host_sensor_sample(SDL_SensorType type, const float* data) noexcept;
 
 void shutdown() noexcept;
 
