@@ -64,6 +64,7 @@ AuroraWindowSize g_windowSize;
 std::vector<AuroraEvent> g_events;
 std::deque<std::string> g_eventStrings;
 std::atomic_bool g_backgrounded = false;
+std::atomic_bool g_hostPaused = false;
 #if defined(SDL_PLATFORM_ANDROID)
 std::atomic_bool g_surfaceReady = false;
 #else
@@ -697,7 +698,9 @@ bool is_paused() noexcept {
   }
   const auto flags = SDL_GetWindowFlags(g_window);
   if (g_hosted) {
-    return false;
+    // The host owns the window, so SDL window flags say nothing about whether
+    // the app is on screen: the host tells us through set_host_paused instead.
+    return g_hostPaused.load(std::memory_order_acquire);
   }
   if ((flags & SDL_WINDOW_HIDDEN) != 0u) {
     return true;
@@ -713,6 +716,20 @@ bool is_paused() noexcept {
 bool is_presentable() noexcept {
   return g_window != nullptr && !g_backgrounded.load(std::memory_order_acquire) &&
          g_surfaceReady.load(std::memory_order_acquire);
+}
+
+void set_host_paused(bool paused) noexcept {
+  if (g_hostPaused.exchange(paused, std::memory_order_acq_rel) == paused) {
+    return;
+  }
+  if (g_sdlCustomEventsStart == 0) {
+    // Aurora is not initialized yet; the flag alone is enough from here on.
+    return;
+  }
+  // sync_paused only runs while events are processed, so wake the game loop
+  // with a custom event for the transition to be reported without waiting for
+  // an unrelated input event that may never come.
+  push_custom_event(CustomEvent::HostPause);
 }
 
 void set_surface_ready(bool ready) noexcept {
