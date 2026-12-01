@@ -12,6 +12,7 @@ namespace aurora::window {
 enum class CustomEvent {
   FutureResize,
   RefreshSurface,
+  HostPause,
   End,
 };
 static Uint32 operator+(Uint32 lhs, CustomEvent rhs) { return lhs + static_cast<Uint32>(rhs); }
@@ -43,6 +44,7 @@ bool get_safe_area(SDL_Rect& area);
 void set_host_safe_insets(int left, int top, int right, int bottom);
 bool is_paused() noexcept;
 bool is_presentable() noexcept;
+void set_host_paused(bool paused) noexcept;
 void set_surface_ready(bool ready) noexcept;
 void set_title(const char* title);
 void set_fullscreen(bool fullscreen);
