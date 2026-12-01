@@ -4,6 +4,7 @@
 
 #include <cstdlib>
 #include <algorithm>
+#include <mutex>
 #include <string_view>
 
 #include <SDL3/SDL_haptic.h>
@@ -114,9 +115,87 @@ int orientation_quarter_turns(const SDL_DisplayOrientation orientation) noexcept
 int g_host_natural_orientation = -1;
 int g_host_current_orientation = -1;
 HostRumbleCallback g_hostRumble = nullptr;
+
+namespace {
+struct HostSensorSample {
+  float data[3] = {0.0f, 0.0f, 0.0f};
+  bool available = false;
+};
+HostSensorSample g_hostSensors[2];
+std::mutex g_hostSensorMutex;
+
+bool read_host_sensor_sample(SDL_SensorType type, float* data, const int n_values) noexcept {
+  if (data == nullptr || n_values < 3) {
+    return false;
+  }
+  if (type != SDL_SENSOR_GYRO && type != SDL_SENSOR_ACCEL) {
+    return false;
+  }
+  const size_t index = type == SDL_SENSOR_ACCEL ? 1 : 0;
+  std::lock_guard lock{g_hostSensorMutex};
+  if (!g_hostSensors[index].available) {
+    return false;
+  }
+  std::copy(g_hostSensors[index].data, g_hostSensors[index].data + 3, data);
+  return true;
+}
+
+bool host_sensor_available(SDL_SensorType type) noexcept {
+  if (type != SDL_SENSOR_GYRO && type != SDL_SENSOR_ACCEL) {
+    return false;
+  }
+  std::lock_guard lock{g_hostSensorMutex};
+  return g_hostSensors[type == SDL_SENSOR_ACCEL ? 1 : 0].available;
+}
+}  // namespace
+
+void rotate_sensor_to_display(float* data, const int n_values) noexcept {
+  if (n_values < 2) {
+    return;
+  }
+
+  int natural = g_host_natural_orientation;
+  int current = g_host_current_orientation;
+  if (natural < 0 || current < 0) {
+    const SDL_DisplayID display = SDL_GetPrimaryDisplay();
+    if (display == 0) {
+      return;
+    }
+    natural = orientation_quarter_turns(SDL_GetNaturalDisplayOrientation(display));
+    current = orientation_quarter_turns(SDL_GetCurrentDisplayOrientation(display));
+  }
+  if (natural < 0 || current < 0) {
+    return;
+  }
+
+  const float x = data[0];
+  const float y = data[1];
+  switch ((current - natural + 4) % 4) {
+  case 1:
+    data[0] = -y;
+    data[1] = x;
+    break;
+  case 2:
+    data[0] = -x;
+    data[1] = -y;
+    break;
+  case 3:
+    data[0] = y;
+    data[1] = -x;
+    break;
+  default:
+    break;
+  }
+}
+
 bool read_sensor_data(const SDL_SensorType type, SDL_Sensor*& cached_sensor, float* data, const int n_values) noexcept {
   if (data == nullptr || n_values <= 0) {
     return false;
+  }
+
+  if (g_hosted && read_host_sensor_sample(type, data, n_values)) {
+    rotate_sensor_to_display(data, n_values);
+    return true;
   }
 
   SDL_Sensor* sensor = open_sensor(type, cached_sensor);
@@ -140,10 +219,23 @@ void close_sensor(SDL_Sensor*& sensor) noexcept {
 }
 } // namespace
 
+void set_host_rumble(HostRumbleCallback callback) noexcept { g_hostRumble = callback; }
+
+void set_host_sensor_sample(SDL_SensorType type, const float* data) noexcept {
+  if (data == nullptr) {
+    return;
+  }
+  if (type != SDL_SENSOR_GYRO && type != SDL_SENSOR_ACCEL) {
+    return;
+  }
+  const size_t index = type == SDL_SENSOR_ACCEL ? 1 : 0;
+  std::lock_guard lock{g_hostSensorMutex};
+  std::copy(data, data + 3, g_hostSensors[index].data);
+  g_hostSensors[index].available = true;
+}
+
 #if defined(SDL_PLATFORM_ANDROID)
 bool rumble_available() noexcept { return open_haptic(); }
-
-void set_host_rumble(HostRumbleCallback callback) noexcept { g_hostRumble = callback; }
 
 void rumble(const uint16_t low_freq_intensity, const uint16_t high_freq_intensity,
             const uint16_t duration_ms) noexcept {
@@ -191,13 +283,23 @@ void shutdown_rumble() noexcept {}
 } // namespace detail
 #endif
 
-bool gyro_available() noexcept { return open_sensor(SDL_SENSOR_GYRO, g_gyro) != nullptr; }
+bool gyro_available() noexcept {
+  if (g_hosted) {
+    return host_sensor_available(SDL_SENSOR_GYRO);
+  }
+  return open_sensor(SDL_SENSOR_GYRO, g_gyro) != nullptr;
+}
 
 bool gyro(float* data, const int n_values) noexcept {
   return read_sensor_data(SDL_SENSOR_GYRO, g_gyro, data, n_values);
 }
 
-bool accel_available() noexcept { return open_sensor(SDL_SENSOR_ACCEL, g_accel) != nullptr; }
+bool accel_available() noexcept {
+  if (g_hosted) {
+    return host_sensor_available(SDL_SENSOR_ACCEL);
+  }
+  return open_sensor(SDL_SENSOR_ACCEL, g_accel) != nullptr;
+}
 
 bool accel(float* data, const int n_values) noexcept {
   return read_sensor_data(SDL_SENSOR_ACCEL, g_accel, data, n_values);
