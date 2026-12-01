@@ -4,6 +4,7 @@
 
 #include <cstdlib>
 #include <algorithm>
+#include <atomic>
 #include <mutex>
 #include <string_view>
 
@@ -112,8 +113,8 @@ int orientation_quarter_turns(const SDL_DisplayOrientation orientation) noexcept
   }
 }
 
-int g_host_natural_orientation = -1;
-int g_host_current_orientation = -1;
+std::atomic<int> g_host_natural_orientation{-1};
+std::atomic<int> g_host_current_orientation{-1};
 HostRumbleCallback g_hostRumble = nullptr;
 
 namespace {
@@ -154,8 +155,8 @@ void rotate_sensor_to_display(float* data, const int n_values) noexcept {
     return;
   }
 
-  int natural = g_host_natural_orientation;
-  int current = g_host_current_orientation;
+  int natural = g_host_natural_orientation.load(std::memory_order_relaxed);
+  int current = g_host_current_orientation.load(std::memory_order_relaxed);
   if (natural < 0 || current < 0) {
     const SDL_DisplayID display = SDL_GetPrimaryDisplay();
     if (display == 0) {
@@ -193,7 +194,14 @@ bool read_sensor_data(const SDL_SensorType type, SDL_Sensor*& cached_sensor, flo
     return false;
   }
 
-  if (g_hosted && read_host_sensor_sample(type, data, n_values)) {
+  if (g_hosted) {
+    // Hosted: the host owns the sensors, so SDL neither enumerates nor supplies
+    // them. Falling through to the SDL path would open sensors the host never
+    // uses and report data the original app's host path does not read.
+    static_cast<void>(cached_sensor);
+    if (!read_host_sensor_sample(type, data, n_values)) {
+      return false;
+    }
     rotate_sensor_to_display(data, n_values);
     return true;
   }
@@ -318,8 +326,8 @@ SDL_Sensor* sensor(SDL_SensorType type) noexcept {
 }
 
 void set_sensor_orientation(const int natural_quarter_turns, const int current_quarter_turns) noexcept {
-  g_host_natural_orientation = natural_quarter_turns;
-  g_host_current_orientation = current_quarter_turns;
+  g_host_natural_orientation.store(natural_quarter_turns, std::memory_order_relaxed);
+  g_host_current_orientation.store(current_quarter_turns, std::memory_order_relaxed);
 }
 
 void rotate_sensor(float* data, int count) noexcept {
