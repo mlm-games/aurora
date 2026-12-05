@@ -301,6 +301,12 @@ bool begin_frame() noexcept {
 
 #ifdef AURORA_ENABLE_GX
 namespace {
+using aurora::webgpu::create_copy_bind_group;
+using aurora::webgpu::copy_pipeline;
+using aurora::webgpu::create_render_texture;
+using aurora::webgpu::resample;
+using aurora::webgpu::resample_uniform;
+
 webgpu::TextureWithSampler g_hostResample;
 wgpu::Buffer g_hostResampleUniforms;
 
@@ -314,14 +320,17 @@ uint32_t scissor_coord(float value, uint32_t extent) {
 // do, so the configured resampler still applies.
 void present_to_host(wgpu::CommandEncoder& encoder, const wgpu::BindGroup& rmlBindGroup, bool rmlOverlay,
                      const imgui::DrawData& drawData) {
-  const auto& config = webgpu::g_graphicsConfig.surfaceConfiguration;
-  if (!g_hostPresentTexture || g_hostPresentTexture.GetWidth() != config.width ||
-      g_hostPresentTexture.GetHeight() != config.height) {
+  const auto efb = gfx::efb::applied_state();
+  const uint32_t targetWidth = efb.xfb.size.native_fb_width;
+  const uint32_t targetHeight = efb.xfb.size.native_fb_height;
+  const auto format = gfx::color_format();
+  if (!g_hostPresentTexture || g_hostPresentTexture.GetWidth() != targetWidth ||
+      g_hostPresentTexture.GetHeight() != targetHeight) {
     const wgpu::TextureDescriptor descriptor{
         .label = "Aurora host presentation",
         .usage = wgpu::TextureUsage::RenderAttachment | wgpu::TextureUsage::CopySrc,
-        .size = {config.width, config.height, 1},
-        .format = config.format,
+        .size = {targetWidth, targetHeight, 1},
+        .format = format,
     };
     g_hostPresentTexture = g_device.CreateTexture(&descriptor);
   }
@@ -330,13 +339,12 @@ void present_to_host(wgpu::CommandEncoder& encoder, const wgpu::BindGroup& rmlBi
   }
 
   auto source = gfx::detail::xfb_present_source();
-  const auto efb = gfx::efb::applied_state();
   const auto viewport = webgpu::calculate_present_viewport(efb.xfb.size.native_fb_width, efb.xfb.size.native_fb_height,
                                                           source.size.width, source.size.height);
   const auto width = std::max(1u, static_cast<uint32_t>(std::lround(viewport.width)));
   const auto height = std::max(1u, static_cast<uint32_t>(std::lround(viewport.height)));
   if (!g_hostResample.view || g_hostResample.size.width != width || g_hostResample.size.height != height ||
-      g_hostResample.format != config.format) {
+      g_hostResample.format != format) {
     g_hostResample = webgpu::create_render_texture(width, height, false);
   }
   if (g_hostResample.view) {
@@ -368,15 +376,15 @@ void present_to_host(wgpu::CommandEncoder& encoder, const wgpu::BindGroup& rmlBi
   };
   auto pass = encoder.BeginRenderPass(&passDescriptor);
   pass.SetViewport(viewport.left, viewport.top, viewport.width, viewport.height, 0.f, 1.f);
-  const auto x = scissor_coord(std::floor(viewport.left), config.width);
-  const auto y = scissor_coord(std::floor(viewport.top), config.height);
-  pass.SetScissorRect(x, y, scissor_coord(std::ceil(viewport.left + viewport.width), config.width) - x,
-                      scissor_coord(std::ceil(viewport.top + viewport.height), config.height) - y);
-  pass.SetPipeline(webgpu::copy_pipeline(config.format));
+  const auto x = scissor_coord(std::floor(viewport.left), targetWidth);
+  const auto y = scissor_coord(std::floor(viewport.top), targetHeight);
+  pass.SetScissorRect(x, y, scissor_coord(std::ceil(viewport.left + viewport.width), targetWidth) - x,
+                      scissor_coord(std::ceil(viewport.top + viewport.height), targetHeight) - y);
+  pass.SetPipeline(webgpu::copy_pipeline(format));
   pass.SetBindGroup(0, rmlBindGroup && !rmlOverlay ? rmlBindGroup : webgpu::create_copy_bind_group(source));
   pass.Draw(3);
   if (rmlBindGroup && rmlOverlay) {
-    pass.SetPipeline(webgpu::copy_pipeline(config.format, true));
+    pass.SetPipeline(webgpu::copy_pipeline(format, true));
     pass.SetBindGroup(0, rmlBindGroup);
     pass.Draw(3);
   }
@@ -392,7 +400,7 @@ void present_to_host(wgpu::CommandEncoder& encoder, const wgpu::BindGroup& rmlBi
         .colorAttachments = &overlayAttachment,
     };
     auto overlay = encoder.BeginRenderPass(&overlayDescriptor);
-    overlay.SetViewport(0.f, 0.f, static_cast<float>(config.width), static_cast<float>(config.height), 0.f, 1.f);
+    overlay.SetViewport(0.f, 0.f, static_cast<float>(targetWidth), static_cast<float>(targetHeight), 0.f, 1.f);
     imgui::render(overlay, drawData);
     overlay.End();
   }
@@ -426,8 +434,11 @@ void end_frame() noexcept {
     rmlOverlay = rmlFrame.overlay;
   }
 #endif
-  gfx::detail::record_xfb_present(std::move(drawData), std::move(rmlBindGroup), rmlOverlay);
-  gfx::end_frame([](wgpu::CommandEncoder& encoder, std::vector<gfx::AfterSubmitCallback> callbacks) {
+  if (!g_hosted) {
+    gfx::detail::record_xfb_present(std::move(drawData), std::move(rmlBindGroup), rmlOverlay);
+  }
+  gfx::end_frame([drawData, rmlBindGroup, rmlOverlay](
+                     wgpu::CommandEncoder& encoder, std::vector<gfx::AfterSubmitCallback> callbacks) {
     if (g_hosted) {
       present_to_host(encoder, rmlBindGroup, rmlOverlay, drawData);
     }
@@ -463,7 +474,6 @@ void end_frame() noexcept {
     TracyPlot("aurora: lastIndexSize", static_cast<int64_t>(stats.lastIndexSize));
     TracyPlot("aurora: lastStorageSize", static_cast<int64_t>(stats.lastStorageSize));
     TracyPlot("aurora: lastTextureUploadSize", static_cast<int64_t>(stats.lastTextureUploadSize));
-  });
 
 #endif
 }
@@ -481,10 +491,11 @@ void aurora_end_frame() { aurora::end_frame(); }
 static bool read_frame_rgba8(uint8_t* dst, uint32_t capacity, uint32_t* width, uint32_t* height, bool usePresent) {
 #ifdef AURORA_ENABLE_GX
   using namespace aurora::webgpu;
-  if (dst == nullptr || width == nullptr || height == nullptr || !g_device || !g_queue) {
+  if (dst == nullptr || width == nullptr || height == nullptr || !aurora::webgpu::g_device ||
+      !aurora::webgpu::g_queue) {
     return false;
   }
-  webgpu::TextureWithSampler source;
+  aurora::webgpu::TextureWithSampler source;
   if (usePresent) {
     if (!aurora::g_hostPresentTexture) {
       return false;
@@ -492,9 +503,9 @@ static bool read_frame_rgba8(uint8_t* dst, uint32_t capacity, uint32_t* width, u
     source.texture = aurora::g_hostPresentTexture;
     source.size.width = aurora::g_hostPresentTexture.GetWidth();
     source.size.height = aurora::g_hostPresentTexture.GetHeight();
-    source.format = g_graphicsConfig.surfaceConfiguration.format;
+    source.format = aurora::gfx::color_format();
   } else {
-    source = aurora::gfx::xfb_present_source();
+    source = aurora::gfx::detail::xfb_present_source();
     if (!source.texture || source.size.width == 0 || source.size.height == 0) {
       return false;
     }
