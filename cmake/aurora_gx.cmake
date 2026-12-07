@@ -24,6 +24,11 @@ add_library(aurora_gx STATIC
         lib/gx/pipeline.cpp
         lib/gx/shader.cpp
         lib/gx/shader_info.cpp
+        lib/gfx/png_io.cpp
+        lib/gfx/png_io.hpp
+)
+if(NOT AURORA_RECKO_GX)
+    target_sources(aurora_gx PRIVATE
         lib/dolphin/gx/GXBump.cpp
         lib/dolphin/gx/GXCull.cpp
         lib/dolphin/gx/GXCpu2Efb.cpp
@@ -43,9 +48,9 @@ add_library(aurora_gx STATIC
         lib/dolphin/gx/GXTransform.cpp
         lib/dolphin/gx/GXVert.cpp
         lib/dolphin/gx/GXAurora.cpp
-        lib/gfx/png_io.cpp
-        lib/gfx/png_io.hpp
-)
+    )
+endif()
+
 add_library(aurora::gx ALIAS aurora_gx)
 set_target_properties(aurora_gx PROPERTIES FOLDER "aurora")
 
