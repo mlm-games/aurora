@@ -297,6 +297,15 @@ std::optional<Command> Reader::next() {
 }
 
 std::optional<std::vector<u8>> optimize(const u8* dl, u32 size, const GXVtxDescList* desc, const VtxFmtLists* fmts) {
+#ifdef AURORA_RECKO_GX
+  // The recko processor consumes plain hardware streams; aurora-private draw
+  // packets would be misparsed. Keep the original display list untouched.
+  (void)dl;
+  (void)size;
+  (void)desc;
+  (void)fmts;
+  return std::nullopt;
+#endif
   Reader reader{dl, size, desc, fmts};
   std::vector<u8> out;
   out.reserve(size);

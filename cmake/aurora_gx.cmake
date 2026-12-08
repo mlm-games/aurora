@@ -27,6 +27,9 @@ add_library(aurora_gx STATIC
         lib/gfx/png_io.cpp
         lib/gfx/png_io.hpp
 )
+if(AURORA_RECKO_GX)
+    target_compile_definitions(aurora_gx PRIVATE AURORA_RECKO_GX=1)
+endif()
 if(NOT AURORA_RECKO_GX)
     target_sources(aurora_gx PRIVATE
         lib/dolphin/gx/GXBump.cpp
