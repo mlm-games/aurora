@@ -12,6 +12,8 @@
 #include <array>
 #include <filesystem>
 #include <limits>
+#include <mutex>
+#include <optional>
 #include <ranges>
 #include <sys/stat.h>
 
@@ -38,6 +40,9 @@ std::array<PADButtonMapping, PAD_BUTTON_COUNT> g_defaultButtonsStandard{{
 
 std::array<PADStatus, PAD_CHANMAX> g_virtualPadStatus{};
 std::array<bool, PAD_CHANMAX> g_virtualPadActive{};
+std::mutex g_hostPadMutex;
+std::optional<PADStatus> g_hostPad;
+PADStatus g_hostPresses{};
 
 std::array<PADButtonMapping, PAD_BUTTON_COUNT> g_defaultButtonsXBox360{{
     {SDL_GAMEPAD_BUTTON_SOUTH, PAD_BUTTON_A},
@@ -711,6 +716,29 @@ static void merge_virtual_status(PADStatus& status, const PADStatus& virtualStat
   status.analogB = std::max(status.analogB, virtualStatus.analogB);
 }
 
+void aurora::device::set_host_pad(const PADStatus* status) noexcept {
+  std::lock_guard lock(g_hostPadMutex);
+  if (!status) {
+    g_hostPad.reset();
+    g_hostPresses = {};
+    return;
+  }
+  g_hostPad = *status;
+  g_hostPresses.button |= status->button;
+  g_hostPresses.triggerLeft = std::max(g_hostPresses.triggerLeft, status->triggerLeft);
+  g_hostPresses.triggerRight = std::max(g_hostPresses.triggerRight, status->triggerRight);
+}
+
+static std::optional<PADStatus> sample_host_pad() {
+  std::lock_guard lock(g_hostPadMutex);
+  auto pad = g_hostPad;
+  if (pad) {
+    merge_virtual_status(*pad, g_hostPresses);
+    g_hostPresses = {};
+  }
+  return pad;
+}
+
 u32 PADRead(PADStatus* status) {
   if (!g_initialized) {
     Log.fatal("PADRead called before PADInit()!");
@@ -721,6 +749,7 @@ u32 PADRead(PADStatus* status) {
   const bool captureHeldInput = g_suppressHeldOnRead && !g_blockPAD;
   g_suppressHeldOnRead = false;
 
+  const auto hostPad = sample_host_pad();
   uint32_t rumbleSupport = 0;
   for (uint32_t i = 0; i < PAD_CHANMAX; ++i) {
     memset(&status[i], 0, sizeof(PADStatus));
@@ -729,7 +758,7 @@ u32 PADRead(PADStatus* status) {
       rumbleSupport |= PAD_CHAN0_BIT;
     }
     auto controller = aurora::input::get_controller_for_player(i);
-    if (controller == nullptr && !g_keyboardBindings[i].m_mappingsSet && !g_virtualPadActive[i]) {
+    if (controller == nullptr && !g_keyboardBindings[i].m_mappingsSet && !g_virtualPadActive[i] && !(i == 0 && hostPad)) {
       status[i].err = PAD_ERR_NO_CONTROLLER;
       g_suppressedButtons[i] = 0;
       g_suppressLeftTrigger[i] = false;
@@ -938,6 +967,9 @@ u32 PADRead(PADStatus* status) {
       }
     }
 
+    if (i == 0 && hostPad) {
+      merge_virtual_status(status[i], *hostPad);
+    }
     if (g_blockPAD) {
       neutralize_status(status[i]);
     } else {

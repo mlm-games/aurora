@@ -14,6 +14,7 @@
 #include "gx/gx.hpp"
 #include "gx/texture.hpp"
 #include "imgui.hpp"
+#include <imgui.h>
 #include "webgpu/gpu.hpp"
 #include "webgpu/gpu_prof.hpp"
 #include <webgpu/webgpu_cpp.h>
@@ -262,6 +263,11 @@ bool begin_frame() noexcept {
   }
 
   imgui::new_frame(window::get_window_size());
+#ifdef AURORA_RECKO_GX
+  if (g_hosted) {
+    return true;
+  }
+#endif
   if (!gfx::begin_frame()) {
     return false;
   }
@@ -273,6 +279,15 @@ bool begin_frame() noexcept {
 void end_frame() noexcept {
   ZoneScoped;
 #ifdef AURORA_ENABLE_GX
+#ifdef AURORA_RECKO_GX
+  if (g_hosted) {
+    ImGui::EndFrame();
+    if (g_frameCallback != nullptr) {
+      g_frameCallback();
+    }
+    return;
+  }
+#endif
   gx::fifo::drain();
   gx::fifo::end_frame();
   gx::texture::end_frame();
