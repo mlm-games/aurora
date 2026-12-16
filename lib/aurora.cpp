@@ -189,19 +189,25 @@ AuroraInfo initialize(int argc, char* argv[], const AuroraConfig& config) noexce
 #ifdef AURORA_ENABLE_GX
   gfx::initialize();
   gx::fifo::init();
-  imgui::create_context();
+  if (!g_hostedRecko) {
+    imgui::create_context();
+  }
 #endif
   const auto size = window::get_window_size();
   Log.info("Using framebuffer size {}x{} scale {}", size.fb_width, size.fb_height, size.scale);
 #ifdef AURORA_ENABLE_GX
-  if (g_config.imGuiInitCallback != nullptr) {
-    g_config.imGuiInitCallback(&size);
+  if (!g_hostedRecko) {
+    if (g_config.imGuiInitCallback != nullptr) {
+      g_config.imGuiInitCallback(&size);
+    }
+    imgui::initialize();
   }
-  imgui::initialize();
 #endif
 
 #ifdef AURORA_ENABLE_RMLUI
-  rmlui::initialize(size);
+  if (!g_hostedRecko) {
+    rmlui::initialize(size);
+  }
 #endif
 
   g_initialFrame = true;
@@ -220,9 +226,13 @@ void shutdown() noexcept {
   gx::fifo::shutdown();
   gfx::render_worker::synchronize();
 #ifdef AURORA_ENABLE_RMLUI
-  rmlui::shutdown();
+  if (!g_hostedRecko) {
+    rmlui::shutdown();
+  }
 #endif
-  imgui::shutdown();
+  if (!g_hostedRecko) {
+    imgui::shutdown();
+  }
   g_hostPresentTexture = {};
   gfx::shutdown();
   webgpu::shutdown();
@@ -262,12 +272,12 @@ bool begin_frame() noexcept {
     }
   }
 
-  imgui::new_frame(window::get_window_size());
 #ifdef AURORA_RECKO_GX
   if (g_hosted) {
     return true;
   }
 #endif
+  imgui::new_frame(window::get_window_size());
   if (!gfx::begin_frame()) {
     return false;
   }
@@ -281,7 +291,6 @@ void end_frame() noexcept {
 #ifdef AURORA_ENABLE_GX
 #ifdef AURORA_RECKO_GX
   if (g_hosted) {
-    ImGui::EndFrame();
     if (g_frameCallback != nullptr) {
       g_frameCallback();
     }

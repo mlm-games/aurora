@@ -189,7 +189,7 @@ void sync_paused() {
 
 void process_event(SDL_Event& event) {
   const bool primaryWindow = targets_primary_window(&event);
-  if (primaryWindow) {
+  if (primaryWindow && !g_hostedRecko) {
 #ifdef AURORA_ENABLE_GX
     imgui::process_event(event);
 #endif

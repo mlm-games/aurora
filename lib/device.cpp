@@ -243,7 +243,7 @@ void set_host_sensor_sample(SDL_SensorType type, const float* data) noexcept {
 }
 
 #if defined(SDL_PLATFORM_ANDROID)
-bool rumble_available() noexcept { return open_haptic(); }
+bool rumble_available() noexcept { return g_hosted ? g_hostRumble != nullptr : open_haptic(); }
 
 void rumble(const uint16_t low_freq_intensity, const uint16_t high_freq_intensity,
             const uint16_t duration_ms) noexcept {
@@ -278,12 +278,15 @@ void shutdown_rumble() noexcept {
 }
 } // namespace detail
 #elif !defined(SDL_PLATFORM_IOS) || defined(SDL_PLATFORM_TVOS)
-bool rumble_available() noexcept { return false; }
+bool rumble_available() noexcept { return g_hosted && g_hostRumble != nullptr; }
 
 void rumble(const uint16_t lowFreq, const uint16_t highFreq, const uint16_t durationMs) noexcept {
   static_cast<void>(lowFreq);
   static_cast<void>(highFreq);
   static_cast<void>(durationMs);
+  if (g_hosted && g_hostRumble != nullptr) {
+    g_hostRumble(lowFreq, highFreq, durationMs);
+  }
 }
 
 namespace detail {

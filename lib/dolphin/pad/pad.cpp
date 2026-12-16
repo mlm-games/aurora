@@ -751,6 +751,27 @@ u32 PADRead(PADStatus* status) {
 
   const auto hostPad = sample_host_pad();
   uint32_t rumbleSupport = 0;
+  if (aurora::g_hosted) {
+    if (device_rumble_available_for_port(0)) {
+      rumbleSupport |= PAD_CHAN0_BIT;
+    }
+    for (uint32_t i = 0; i < PAD_CHANMAX; ++i) {
+      memset(&status[i], 0, sizeof(PADStatus));
+      if (i == 0 && hostPad) {
+        status[i].err = PAD_ERR_NONE;
+        merge_virtual_status(status[i], *hostPad);
+      } else if (g_virtualPadActive[i]) {
+        status[i].err = PAD_ERR_NONE;
+        merge_virtual_status(status[i], g_virtualPadStatus[i]);
+      } else {
+        status[i].err = PAD_ERR_NO_CONTROLLER;
+      }
+      if (g_blockPAD) {
+        neutralize_status(status[i]);
+      }
+    }
+    goto pad_log;
+  }
   for (uint32_t i = 0; i < PAD_CHANMAX; ++i) {
     memset(&status[i], 0, sizeof(PADStatus));
     // Support device rumble on port 0 regardless of whether a controller is connected.
@@ -979,6 +1000,7 @@ u32 PADRead(PADStatus* status) {
       }
     }
   }
+pad_log:
   if (const char* path = std::getenv("DUSK_CORE_STATE_LOG"); path != nullptr) {
     const PADStatus& state = status[0];
     uint32_t buttons = 0;
@@ -1772,6 +1794,9 @@ BOOL PADGetColor(const u32 port, u8* red, u8* green, u8* blue) {
 }
 
 BOOL PADSetSensorEnabled(const u32 port, const PADSensorType sensor, const BOOL enabled) {
+  if (aurora::g_hosted) {
+    return device_sensor_available_for_port(port, sensor) ? TRUE : FALSE;
+  }
   const auto* ctrl = aurora::input::get_controller_for_player(port);
 
   if (controller_has_sensor(ctrl, sensor)) {
@@ -1784,6 +1809,9 @@ BOOL PADSetSensorEnabled(const u32 port, const PADSensorType sensor, const BOOL 
 }
 
 BOOL PADHasSensor(const u32 port, const PADSensorType sensor) {
+  if (aurora::g_hosted) {
+    return device_sensor_available_for_port(port, sensor) ? TRUE : FALSE;
+  }
   const auto* ctrl = aurora::input::get_controller_for_player(port);
   if (controller_has_sensor(ctrl, sensor)) {
     return TRUE;
@@ -1793,6 +1821,9 @@ BOOL PADHasSensor(const u32 port, const PADSensorType sensor) {
 }
 
 BOOL PADGetSensorData(const u32 port, const PADSensorType sensor, f32* data, const int nValues) {
+  if (aurora::g_hosted) {
+    return get_device_sensor_data(sensor, data, nValues) ? TRUE : FALSE;
+  }
   const auto* ctrl = aurora::input::get_controller_for_player(port);
   if (controller_has_sensor(ctrl, sensor)) {
     return SDL_GetGamepadSensorData(ctrl->m_controller, static_cast<SDL_SensorType>(sensor), data, nValues);

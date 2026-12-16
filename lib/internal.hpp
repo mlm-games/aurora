@@ -181,6 +181,11 @@ ALWAYS_INLINE constexpr auto underlying(T value) noexcept -> std::underlying_typ
 namespace aurora {
 extern AuroraConfig g_config;
 extern bool g_hosted;
+#ifdef AURORA_RECKO_GX
+inline const bool& g_hostedRecko = g_hosted;
+#else
+inline constexpr bool g_hostedRecko = false;
+#endif
 extern uint32_t g_sdlCustomEventsStart;
 extern char g_gameName[4];
 
