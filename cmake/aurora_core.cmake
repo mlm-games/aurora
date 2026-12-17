@@ -19,7 +19,7 @@ set_target_properties(aurora_core PROPERTIES FOLDER "aurora")
 
 target_compile_definitions(aurora_core PUBLIC AURORA TARGET_PC)
 if (AURORA_RECKO_GX)
-    set_property(SOURCE lib/aurora.cpp APPEND PROPERTY COMPILE_DEFINITIONS AURORA_RECKO_GX=1)
+    target_compile_definitions(aurora_core PRIVATE AURORA_RECKO_GX=1)
 endif ()
 target_include_directories(aurora_core PUBLIC include)
 target_link_libraries(aurora_core PUBLIC fmt::fmt ${AURORA_SDL3_TARGET} xxHash::xxhash)

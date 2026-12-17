@@ -725,6 +725,9 @@ void aurora::device::set_host_pad(const PADStatus* status) noexcept {
   }
   g_hostPad = *status;
   g_hostPresses.button |= status->button;
+  g_hostPresses.extButton |= status->extButton;
+  g_hostPresses.analogA = std::max(g_hostPresses.analogA, status->analogA);
+  g_hostPresses.analogB = std::max(g_hostPresses.analogB, status->analogB);
   g_hostPresses.triggerLeft = std::max(g_hostPresses.triggerLeft, status->triggerLeft);
   g_hostPresses.triggerRight = std::max(g_hostPresses.triggerRight, status->triggerRight);
 }
